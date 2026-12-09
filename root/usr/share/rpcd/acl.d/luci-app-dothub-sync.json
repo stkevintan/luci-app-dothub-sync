@@ -1,0 +1,17 @@
+{
+	"luci-app-dothub-sync": {
+		"description": "Grant access to DotHub Sync configuration, manual sync, logs, and rollback",
+		"read": {
+			"uci": [ "dothub-sync" ],
+			"ubus": {
+				"luci.dothub-sync": [ "status" ]
+			}
+		},
+		"write": {
+			"uci": [ "dothub-sync" ],
+			"ubus": {
+				"luci.dothub-sync": [ "run", "rollback", "apply" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,89 @@
+#!/bin/sh /etc/rc.common
+
+START=96
+STOP=10
+USE_PROCD=1
+
+CRON_FILE="/etc/crontabs/root"
+CRON_TAG="# dothub-sync"
+
+is_valid_cron_expr() {
+	local expr="$1"
+	local count=0 field
+	[ -n "$expr" ] || return 1
+	# Reject shell metacharacters and control chars
+	case "$expr" in
+		*[\;\|\&\`\$\(\)\<\>\"\'\\]*) return 1 ;;
+	esac
+	for field in $expr; do
+		count=$((count + 1))
+		case "$field" in
+			*[!0-9*/,-]*) return 1 ;;
+		esac
+	done
+	[ "$count" -eq 5 ]
+}
+
+update_cron() {
+	local want="$1"
+	local expr="$2"
+	local line=""
+	local current=""
+	local changed=0
+
+	mkdir -p /etc/crontabs
+	[ -f "$CRON_FILE" ] || touch "$CRON_FILE"
+
+	if [ "$want" = "1" ]; then
+		if ! is_valid_cron_expr "$expr"; then
+			expr="*/30 * * * *"
+		fi
+		line="${expr} /usr/bin/dothub-sync sync >/dev/null 2>&1 ${CRON_TAG}"
+		current="$(grep -F "$CRON_TAG" "$CRON_FILE" 2>/dev/null | head -n 1 || true)"
+		if [ "$current" != "$line" ]; then
+			grep -Fv "$CRON_TAG" "$CRON_FILE" > "${CRON_FILE}.tmp" || true
+			printf '%s\n' "$line" >> "${CRON_FILE}.tmp"
+			mv -f "${CRON_FILE}.tmp" "$CRON_FILE"
+			changed=1
+		fi
+	else
+		if grep -Fq "$CRON_TAG" "$CRON_FILE"; then
+			grep -Fv "$CRON_TAG" "$CRON_FILE" > "${CRON_FILE}.tmp" || true
+			mv -f "${CRON_FILE}.tmp" "$CRON_FILE"
+			changed=1
+		fi
+	fi
+
+	if [ "$changed" = "1" ] && [ -x /etc/init.d/cron ]; then
+		/etc/init.d/cron restart >/dev/null 2>&1 || true
+	fi
+}
+
+start_service() {
+	local enabled cron_enabled cron_expr
+
+	[ -f /etc/config/dothub-sync ] && chmod 600 /etc/config/dothub-sync 2>/dev/null || true
+
+	config_load dothub-sync
+	config_get enabled main enabled "0"
+	config_get cron_enabled main cron_enabled "0"
+	config_get cron_expr main cron_expr "*/30 * * * *"
+
+	if [ "$enabled" = "1" ] && [ "$cron_enabled" = "1" ]; then
+		update_cron 1 "$cron_expr"
+	else
+		update_cron 0 ""
+	fi
+}
+
+stop_service() {
+	update_cron 0 ""
+}
+
+service_triggers() {
+	procd_add_reload_trigger "dothub-sync"
+}
+
+reload_service() {
+	start
+}

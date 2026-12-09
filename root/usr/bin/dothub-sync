@@ -1,0 +1,989 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# dothub-sync: OpenWrt pull client for DotHub dotfiles manifests and direct URL/subscription targets.
+
+set -eu
+
+ROOT_PREFIX="${DOTHUB_SYNC_ROOT:-}"
+STATE_DIR="${DOTHUB_SYNC_STATE_DIR:-/tmp/dothub-sync}"
+BACKUP_DIR="${DOTHUB_SYNC_BACKUP_DIR:-${ROOT_PREFIX}/etc/dothub-sync/backups}"
+FUNCTIONS_SH="${DOTHUB_SYNC_FUNCTIONS_SH:-/lib/functions.sh}"
+
+LOCK_DIR="${STATE_DIR}/lock"
+WORK_DIR="${STATE_DIR}/work"
+LOG_FILE="${STATE_DIR}/last_run.log"
+STATE_JSON="${STATE_DIR}/last_run.json"
+ETAG_FILE="${STATE_DIR}/manifest.etag"
+RELOAD_QUEUE="${WORK_DIR}/reloads.list"
+TARGETS_JSON_TMP="${WORK_DIR}/targets.jsonl"
+
+DRY_RUN=0
+FORCE=0
+MANUAL=0
+ONLY_MODE="all"
+ONLY_TARGET=""
+RUN_RELOAD=1
+
+# Global config defaults (overridden by UCI)
+CFG_ENABLED="0"
+CFG_SERVER_URL=""
+CFG_DOTFILES_TOKEN=""
+CFG_SKIP_COMMON="1"
+CFG_ALLOWED_PREFIX="etc/"
+CFG_BACKUP_ENABLED="1"
+CFG_TIMEOUT="30"
+CFG_INSECURE_TLS="0"
+
+# Counters for summary
+DF_STATUS="skipped"
+DF_TOTAL=0
+DF_UPDATED=0
+DF_UNCHANGED=0
+DF_SKIPPED=0
+DF_FAILED=0
+
+URL_TOTAL=0
+URL_UPDATED=0
+URL_UNCHANGED=0
+URL_FAILED=0
+URL_ROLLED_BACK=0
+
+OVERALL_OK=1
+HOOK_COUNT=0
+
+# --- Utilities ---
+
+mkdir_p() {
+	[ -d "$1" ] || mkdir -p "$1"
+}
+
+now_iso() {
+	date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date '+%Y-%m-%d %H:%M:%S'
+}
+
+log() {
+	_ts="$(date '+%H:%M:%S' 2>/dev/null || true)"
+	_line="[${_ts}] $*"
+	printf '%s\n' "$_line"
+	if [ -n "${LOG_ACTIVE:-}" ]; then
+		printf '%s\n' "$_line" >> "$LOG_FILE"
+	fi
+}
+
+json_escape() {
+	printf '%s' "$1" | awk '
+		BEGIN { ORS="" }
+		{
+			if (NR > 1) printf "\\n"
+			gsub(/\\/, "\\\\")
+			gsub(/"/, "\\\"")
+			gsub(/\t/, "\\t")
+			gsub(/\r/, "")
+			printf "%s", $0
+		}
+	'
+}
+
+redact_url() {
+	printf '%s' "$1" | awk '{
+		u = $0
+		if (match(u, /^https?:\/\/[^\/]+/)) {
+			origin = substr(u, RSTART, RLENGTH)
+			rest = substr(u, RSTART + RLENGTH)
+			n = split(rest, segs, "/")
+			if (n <= 2) {
+				print origin "/<redacted>"
+			} else {
+				tail = segs[n]
+				sub(/\?.*$/, "", tail)
+				if (tail == "") tail = "..."
+				print origin "/<redacted>/" tail
+			}
+		} else {
+			print "<redacted>"
+		}
+	}'
+}
+
+file_sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	elif command -v openssl >/dev/null 2>&1; then
+		openssl dgst -sha256 "$1" | awk '{print $NF}'
+	else
+		return 1
+	fi
+}
+
+string_sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		printf '%s' "$1" | sha256sum | awk '{print $1}'
+	elif command -v openssl >/dev/null 2>&1; then
+		printf '%s' "$1" | openssl dgst -sha256 | awk '{print $NF}'
+	else
+		printf '%s' "$1" | tr '/ ' '__'
+	fi
+}
+
+detect_http_client() {
+	if command -v curl >/dev/null 2>&1; then
+		printf 'curl'
+	elif command -v uclient-fetch >/dev/null 2>&1; then
+		printf 'uclient-fetch'
+	elif command -v wget >/dev/null 2>&1; then
+		printf 'wget'
+	else
+		printf 'none'
+	fi
+}
+
+# Fetch URL to output file.
+# Args: url out_file [etag_in] [etag_out_file] [user_agent]
+# Echoes HTTP status code (200 / 304 / err_code) on stdout, returns 0 for 200/304 else 1.
+http_fetch() {
+	_url="$1"
+	_out="$2"
+	_etag_in="${3:-}"
+	_etag_out="${4:-}"
+	_ua="${5:-}"
+	_client="$(detect_http_client)"
+	_hdr="${WORK_DIR}/http_headers.tmp"
+	rm -f "$_out" "$_hdr"
+
+	case "$_client" in
+		curl)
+			set -- curl -sSL --connect-timeout 10 --max-time "$CFG_TIMEOUT" -D "$_hdr" -o "$_out" -w '%{http_code}'
+			[ "$CFG_INSECURE_TLS" = "1" ] && set -- "$@" -k
+			[ -n "$_ua" ] && set -- "$@" -A "$_ua"
+			[ -n "$_etag_in" ] && set -- "$@" -H "If-None-Match: ${_etag_in}"
+			set -- "$@" "$_url"
+			_code="$("$@" 2>/dev/null || echo "000")"
+			if [ -n "$_etag_out" ] && [ -f "$_hdr" ]; then
+				_new_etag="$(awk 'BEGIN{IGNORECASE=1} /^etag:/{sub(/^[^:]*:[ \t]*/,""); sub(/\r$/,""); v=$0} END{print v}' "$_hdr")"
+				[ -n "$_new_etag" ] && printf '%s' "$_new_etag" > "$_etag_out"
+			fi
+			rm -f "$_hdr"
+			printf '%s' "$_code"
+			case "$_code" in
+				200|304) return 0 ;;
+				*) return 1 ;;
+			esac
+			;;
+		uclient-fetch)
+			set -- uclient-fetch -q -T "$CFG_TIMEOUT" -O "$_out"
+			[ "$CFG_INSECURE_TLS" = "1" ] && set -- "$@" --no-check-certificate
+			[ -n "$_ua" ] && set -- "$@" -U "$_ua"
+			set -- "$@" "$_url"
+			if "$@" 2>/dev/null; then
+				printf '200'
+				return 0
+			else
+				printf '000'
+				return 1
+			fi
+			;;
+		wget)
+			set -- wget -q -T "$CFG_TIMEOUT" -O "$_out"
+			[ "$CFG_INSECURE_TLS" = "1" ] && set -- "$@" --no-check-certificate
+			[ -n "$_ua" ] && set -- "$@" -U "$_ua"
+			set -- "$@" "$_url"
+			if "$@" 2>/dev/null; then
+				printf '200'
+				return 0
+			else
+				printf '000'
+				return 1
+			fi
+			;;
+		*)
+			printf '000'
+			return 1
+			;;
+	esac
+}
+
+# --- Path Guardrails ---
+
+is_safe_rel_path() {
+	_p="$1"
+	[ -n "$_p" ] || return 1
+	case "$_p" in
+		/*|-*|*\\*|*".."*|*"//"*) return 1 ;;
+		.|./*|*/.|*/./*) return 1 ;;
+	esac
+	# Reject CR/LF/tabs
+	case "$_p" in
+		*"	"*|*"
+"*) return 1 ;;
+	esac
+	return 0
+}
+
+matches_allowed_prefix() {
+	_target="$1"
+	_list="$2"
+	[ -n "$_list" ] || return 0
+	_norm_list="$(printf '%s' "$_list" | tr ',' ' ')"
+	for _pref in $_norm_list; do
+		_pref="${_pref#/}"
+		_pref="${_pref%/}"
+		[ -n "$_pref" ] || continue
+		case "$_target" in
+			"${_pref}/"*) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+is_safe_abs_path() {
+	_p="$1"
+	[ -n "$_p" ] || return 1
+	case "$_p" in
+		/*) ;;
+		*) return 1 ;;
+	esac
+	case "$_p" in
+		/|*\\*|*".."*|*"//"*) return 1 ;;
+		/bin/*|/sbin/*|/lib/*|/usr/bin/*|/usr/sbin/*|/proc/*|/sys/*|/dev/*) return 1 ;;
+	esac
+	return 0
+}
+
+is_valid_mode() {
+	case "$1" in
+		[0-7][0-7][0-7]|[0-7][0-7][0-7][0-7]) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+# --- Locking ---
+
+acquire_lock() {
+	mkdir_p "$STATE_DIR"
+	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+		return 0
+	fi
+	if [ -f "${LOCK_DIR}/pid" ]; then
+		_old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+		if [ -n "$_old_pid" ] && ! kill -0 "$_old_pid" 2>/dev/null; then
+			rm -rf "$LOCK_DIR"
+			if mkdir "$LOCK_DIR" 2>/dev/null; then
+				printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+				return 0
+			fi
+		fi
+	fi
+	log "ERROR: another dothub-sync instance is already running"
+	return 1
+}
+
+release_lock() {
+	rm -rf "$WORK_DIR" "$LOCK_DIR" 2>/dev/null || true
+}
+
+# --- Backups & Atomic Install ---
+
+backup_key_for_path() {
+	string_sha256 "$1"
+}
+
+save_backup() {
+	_abs_path="$1"
+	_real_path="${ROOT_PREFIX}${_abs_path}"
+	[ "$CFG_BACKUP_ENABLED" = "1" ] || return 0
+	[ -f "$_real_path" ] || return 0
+
+	mkdir_p "$BACKUP_DIR"
+	chmod 700 "$BACKUP_DIR" 2>/dev/null || true
+	_key="$(backup_key_for_path "$_abs_path")"
+	cp -p "$_real_path" "${BACKUP_DIR}/${_key}.bak"
+	chmod 600 "${BACKUP_DIR}/${_key}.bak" 2>/dev/null || true
+	_orig_mode="$(stat -c '%a' "$_real_path" 2>/dev/null || echo "0644")"
+	{
+		printf 'path=%s\n' "$_abs_path"
+		printf 'mode=%s\n' "$_orig_mode"
+		printf 'saved_at=%s\n' "$(now_iso)"
+	} > "${BACKUP_DIR}/${_key}.meta"
+	chmod 600 "${BACKUP_DIR}/${_key}.meta" 2>/dev/null || true
+}
+
+restore_backup() {
+	_abs_path="$1"
+	_real_path="${ROOT_PREFIX}${_abs_path}"
+	_key="$(backup_key_for_path "$_abs_path")"
+	_bak="${BACKUP_DIR}/${_key}.bak"
+	_meta="${BACKUP_DIR}/${_key}.meta"
+	if [ ! -f "$_bak" ]; then
+		log "ERROR: no backup found for ${_abs_path}"
+		return 1
+	fi
+	_mode="0644"
+	if [ -f "$_meta" ]; then
+		_m="$(awk -F= '$1=="mode"{print $2; exit}' "$_meta")"
+		is_valid_mode "$_m" && _mode="$_m"
+	fi
+	_dir="$(dirname "$_real_path")"
+	mkdir_p "$_dir"
+	_tmp="${_dir}/.dothub-sync-restore.$$.tmp"
+	cp "$_bak" "$_tmp"
+	chmod "$_mode" "$_tmp" 2>/dev/null || true
+	mv -f "$_tmp" "$_real_path"
+	log "RESTORED backup for ${_abs_path}"
+	return 0
+}
+
+atomic_install() {
+	_staged="$1"
+	_abs_path="$2"
+	_mode="${3:-0644}"
+	_real_path="${ROOT_PREFIX}${_abs_path}"
+	_dir="$(dirname "$_real_path")"
+	mkdir_p "$_dir"
+	_tmp="${_dir}/.dothub-sync.$$.tmp"
+	cp "$_staged" "$_tmp"
+	is_valid_mode "$_mode" || _mode="0644"
+	chmod "$_mode" "$_tmp" 2>/dev/null || true
+	mv -f "$_tmp" "$_real_path"
+}
+
+run_validate_cmd() {
+	_cmd="$1"
+	_staged="$2"
+	[ -n "$_cmd" ] || return 0
+	[ "$_cmd" = "none" ] && return 0
+
+	# Replace %s placeholder with positional parameter "$1" safely
+	_wrapped="$(printf '%s' "$_cmd" | awk '{gsub(/%s/, "\"$1\""); print}')"
+	if sh -c "$_wrapped" _ "$_staged" >/dev/null 2>&1; then
+		return 0
+	fi
+	return 1
+}
+
+queue_reload_cmd() {
+	_cmd="$1"
+	[ -n "$_cmd" ] || return 0
+	touch "$RELOAD_QUEUE"
+	if ! grep -Fqx "$_cmd" "$RELOAD_QUEUE" 2>/dev/null; then
+		printf '%s\n' "$_cmd" >> "$RELOAD_QUEUE"
+	fi
+}
+
+# --- UCI Loading ---
+
+load_main_config() {
+	config_get CFG_ENABLED main enabled "0"
+	config_get CFG_SERVER_URL main server_url ""
+	config_get CFG_DOTFILES_TOKEN main dotfiles_token ""
+	config_get CFG_SKIP_COMMON main skip_common "1"
+	config_get CFG_ALLOWED_PREFIX main allowed_prefix "etc/"
+	config_get CFG_BACKUP_ENABLED main backup_enabled "1"
+	config_get CFG_TIMEOUT main timeout "30"
+	config_get CFG_INSECURE_TLS main insecure_tls "0"
+
+	CFG_SERVER_URL="${CFG_SERVER_URL%/}"
+	case "$CFG_TIMEOUT" in
+		''|*[!0-9]*) CFG_TIMEOUT="30" ;;
+	esac
+	[ "$CFG_TIMEOUT" -ge 5 ] && [ "$CFG_TIMEOUT" -le 300 ] || CFG_TIMEOUT="30"
+}
+
+# Collect dotfiles hooks into temp file separated by ASCII Unit Separator (0x1f)
+# so empty fields are never collapsed by POSIX IFS whitespace rules.
+HOOK_SEP="$(printf '\037')"
+
+collect_hook() {
+	_sec="$1"
+	config_get _en "$_sec" enabled "1"
+	[ "$_en" = "1" ] || return 0
+	config_get _name "$_sec" name "$_sec"
+	config_get _pat "$_sec" pattern ""
+	config_get _vcmd "$_sec" validate_cmd ""
+	config_get _rcmd "$_sec" reload_cmd ""
+	[ -n "$_pat" ] || return 0
+	_pat="${_pat#/}"
+	HOOK_COUNT=$((HOOK_COUNT + 1))
+	printf '%s%s%s%s%s%s%s\n' "$_pat" "$HOOK_SEP" "$_vcmd" "$HOOK_SEP" "$_rcmd" "$HOOK_SEP" "$_name" >> "${WORK_DIR}/hooks.tsv"
+}
+
+# Apply built-in presets for url_target where user fields are empty
+apply_target_preset() {
+	_preset="$1"
+	case "$_preset" in
+		honk-core)
+			[ -z "$T_PATH" ] && T_PATH="/etc/honk/config.dae"
+			[ -z "$T_RELOAD" ] && T_RELOAD="/etc/init.d/honk reload"
+			[ -z "$T_CHECK" ] && T_CHECK="pidof honk-core >/dev/null"
+			[ -z "$T_MODE" ] && T_MODE="0600"
+			;;
+		dae)
+			[ -z "$T_PATH" ] && T_PATH="/etc/dae/config.dae"
+			[ -z "$T_VALIDATE" ] && T_VALIDATE="dae validate -c %s"
+			[ -z "$T_RELOAD" ] && T_RELOAD="/etc/init.d/dae reload"
+			[ -z "$T_CHECK" ] && T_CHECK="pidof dae >/dev/null"
+			[ -z "$T_MODE" ] && T_MODE="0600"
+			;;
+		sing-box)
+			[ -z "$T_PATH" ] && T_PATH="/etc/sing-box/config.json"
+			[ -z "$T_VALIDATE" ] && T_VALIDATE="sing-box check -c %s"
+			[ -z "$T_RELOAD" ] && T_RELOAD="/etc/init.d/sing-box reload"
+			[ -z "$T_CHECK" ] && T_CHECK="pidof sing-box >/dev/null"
+			[ -z "$T_MODE" ] && T_MODE="0600"
+			;;
+		mihomo)
+			[ -z "$T_PATH" ] && T_PATH="/etc/mihomo/config.yaml"
+			[ -z "$T_VALIDATE" ] && T_VALIDATE="mihomo -t -f %s"
+			[ -z "$T_RELOAD" ] && T_RELOAD="/etc/init.d/mihomo reload"
+			[ -z "$T_CHECK" ] && T_CHECK="pidof mihomo >/dev/null"
+			[ -z "$T_MODE" ] && T_MODE="0600"
+			;;
+		dnsmasq)
+			[ -z "$T_PATH" ] && T_PATH="/etc/dnsmasq.d/dothub.conf"
+			[ -z "$T_VALIDATE" ] && T_VALIDATE="dnsmasq --test -C %s"
+			[ -z "$T_RELOAD" ] && T_RELOAD="/etc/init.d/dnsmasq reload"
+			[ -z "$T_CHECK" ] && T_CHECK="pidof dnsmasq >/dev/null"
+			[ -z "$T_MODE" ] && T_MODE="0644"
+			;;
+	esac
+	[ -z "$T_MODE" ] && T_MODE="0644"
+	[ -z "$T_CHECK_DELAY" ] && T_CHECK_DELAY="3"
+	case "$T_CHECK_DELAY" in
+		''|*[!0-9]*) T_CHECK_DELAY="3" ;;
+	esac
+}
+
+# --- Phase 1: Dotfiles Manifest Sync ---
+
+sync_dotfiles() {
+	if [ -z "$CFG_SERVER_URL" ] || [ -z "$CFG_DOTFILES_TOKEN" ]; then
+		DF_STATUS="unconfigured"
+		log "Dotfiles: skipped (server_url or dotfiles_token not configured)"
+		return 0
+	fi
+
+	_manifest_url="${CFG_SERVER_URL}/dotfiles/${CFG_DOTFILES_TOKEN}/manifest?format=tsv"
+	_manifest_file="${WORK_DIR}/manifest.tsv"
+	_new_etag_file="${WORK_DIR}/manifest.etag.new"
+	_prev_etag=""
+	if [ "$FORCE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ -f "$ETAG_FILE" ]; then
+		_prev_etag="$(cat "$ETAG_FILE" 2>/dev/null || true)"
+	fi
+
+	log "Dotfiles: fetching manifest from $(redact_url "$_manifest_url")"
+	_code="$(http_fetch "$_manifest_url" "$_manifest_file" "$_prev_etag" "$_new_etag_file" "luci-app-dothub-sync/0.1.0" || true)"
+
+	if [ "$_code" = "304" ]; then
+		DF_STATUS="not_modified"
+		log "Dotfiles: 304 Not Modified (ETag matched, zero disk writes)"
+		return 0
+	fi
+
+	if [ "$_code" != "200" ] || [ ! -f "$_manifest_file" ]; then
+		DF_STATUS="error"
+		DF_FAILED=$((DF_FAILED + 1))
+		OVERALL_OK=0
+		log "ERROR: Dotfiles manifest fetch failed (HTTP ${_code})"
+		return 1
+	fi
+
+	_tab="$(printf '\t')"
+	_any_fail=0
+	while IFS="$_tab" read -r _target _source _remote_sha || [ -n "${_target:-}" ]; do
+		[ -n "${_target:-}" ] || continue
+		_target="$(printf '%s' "$_target" | tr -d '\r')"
+		_source="$(printf '%s' "${_source:-}" | tr -d '\r')"
+		_remote_sha="$(printf '%s' "${_remote_sha:-}" | tr -d '\r')"
+		DF_TOTAL=$((DF_TOTAL + 1))
+
+		# Guardrail 1: skip common/ desktop dotfiles when skip_common=1
+		if [ "$CFG_SKIP_COMMON" = "1" ]; then
+			case "$_source" in
+				common/*)
+					DF_SKIPPED=$((DF_SKIPPED + 1))
+					log "Dotfiles: skip ${_target} (from common/ layer)"
+					continue
+					;;
+			esac
+		fi
+
+		# Guardrail 2: safe relative path
+		if ! is_safe_rel_path "$_target" || ! is_safe_rel_path "$_source"; then
+			DF_SKIPPED=$((DF_SKIPPED + 1))
+			log "WARN: Dotfiles: rejected unsafe path target='${_target}' source='${_source}'"
+			continue
+		fi
+
+		# Guardrail 3: allowed_prefix
+		if ! matches_allowed_prefix "$_target" "$CFG_ALLOWED_PREFIX"; then
+			DF_SKIPPED=$((DF_SKIPPED + 1))
+			log "Dotfiles: skip ${_target} (outside allowed_prefix '${CFG_ALLOWED_PREFIX}')"
+			continue
+		fi
+
+		_abs_dest="/${_target}"
+		_real_dest="${ROOT_PREFIX}${_abs_dest}"
+
+		# SHA256 fast-path check before downloading
+		if [ "$FORCE" -eq 0 ] && [ -f "$_real_dest" ] && [ -n "$_remote_sha" ]; then
+			_local_sha="$(file_sha256 "$_real_dest" 2>/dev/null || true)"
+			if [ -n "$_local_sha" ] && [ "$_local_sha" = "$_remote_sha" ]; then
+				DF_UNCHANGED=$((DF_UNCHANGED + 1))
+				continue
+			fi
+		fi
+
+		if [ "$DRY_RUN" -eq 1 ]; then
+			DF_UPDATED=$((DF_UPDATED + 1))
+			log "Dotfiles [dry-run]: would update ${_abs_dest} <- ${_source}"
+			continue
+		fi
+
+		_raw_url="${CFG_SERVER_URL}/dotfiles/${CFG_DOTFILES_TOKEN}/raw/${_source}"
+		_staged="${WORK_DIR}/df_${DF_TOTAL}.tmp"
+		_fcode="$(http_fetch "$_raw_url" "$_staged" "" "" "luci-app-dothub-sync/0.1.0" || true)"
+		if [ "$_fcode" != "200" ] || [ ! -f "$_staged" ]; then
+			DF_FAILED=$((DF_FAILED + 1))
+			_any_fail=1
+			OVERALL_OK=0
+			log "ERROR: Dotfiles: failed to download ${_source} (HTTP ${_fcode})"
+			continue
+		fi
+
+		# Verify SHA256 matches manifest if provided
+		_dl_sha="$(file_sha256 "$_staged" 2>/dev/null || true)"
+		if [ -n "$_remote_sha" ] && [ -n "$_dl_sha" ] && [ "$_dl_sha" != "$_remote_sha" ]; then
+			DF_FAILED=$((DF_FAILED + 1))
+			_any_fail=1
+			OVERALL_OK=0
+			rm -f "$_staged"
+			log "ERROR: Dotfiles: SHA256 mismatch for ${_target} (expected ${_remote_sha}, got ${_dl_sha})"
+			continue
+		fi
+
+		# Run matching hook validate commands before writing to flash
+		_val_failed=0
+		if [ -f "${WORK_DIR}/hooks.tsv" ]; then
+			while IFS="$HOOK_SEP" read -r _hpat _hvcmd _hrcmd _hname; do
+				# shellcheck disable=SC2254
+				case "$_target" in
+					$_hpat)
+						if [ -n "$_hvcmd" ]; then
+							if ! run_validate_cmd "$_hvcmd" "$_staged"; then
+								log "ERROR: Dotfiles: validation hook '${_hname}' failed for ${_abs_dest}"
+								_val_failed=1
+								break
+							fi
+						fi
+						;;
+				esac
+			done < "${WORK_DIR}/hooks.tsv"
+		fi
+		if [ "$_val_failed" -eq 1 ]; then
+			DF_FAILED=$((DF_FAILED + 1))
+			_any_fail=1
+			OVERALL_OK=0
+			rm -f "$_staged"
+			continue
+		fi
+
+		save_backup "$_abs_dest"
+		atomic_install "$_staged" "$_abs_dest" "0644"
+		rm -f "$_staged"
+		DF_UPDATED=$((DF_UPDATED + 1))
+		log "Dotfiles: updated ${_abs_dest} <- ${_source}"
+
+		# Queue matching hook reload commands
+		if [ -f "${WORK_DIR}/hooks.tsv" ]; then
+			while IFS="$HOOK_SEP" read -r _hpat _hvcmd _hrcmd _hname; do
+				# shellcheck disable=SC2254
+				case "$_target" in
+					$_hpat)
+						[ -n "$_hrcmd" ] && queue_reload_cmd "$_hrcmd"
+						;;
+				esac
+			done < "${WORK_DIR}/hooks.tsv"
+		fi
+	done < "$_manifest_file"
+
+	# Execute deduplicated dotfiles hook reloads
+	if [ "$DRY_RUN" -eq 0 ] && [ -f "$RELOAD_QUEUE" ]; then
+		while IFS= read -r _rcmd; do
+			[ -n "$_rcmd" ] || continue
+			log "Dotfiles: running reload hook: ${_rcmd}"
+			if ! sh -c "$_rcmd" >/dev/null 2>&1; then
+				log "WARN: Dotfiles reload hook exited non-zero: ${_rcmd}"
+			fi
+		done < "$RELOAD_QUEUE"
+	fi
+
+	if [ "$_any_fail" -eq 0 ]; then
+		DF_STATUS="ok"
+		if [ "$DRY_RUN" -eq 0 ] && [ -s "$_new_etag_file" ]; then
+			mv -f "$_new_etag_file" "$ETAG_FILE"
+		fi
+	else
+		DF_STATUS="partial_error"
+	fi
+}
+
+# --- Phase 2: Direct URL / Subscription Targets ---
+
+record_target_result() {
+	_tname="$1"
+	_tpath="$2"
+	_tstatus="$3"
+	_tmsg="$4"
+	printf '{"name":"%s","path":"%s","status":"%s","message":"%s"}\n' \
+		"$(json_escape "$_tname")" \
+		"$(json_escape "$_tpath")" \
+		"$(json_escape "$_tstatus")" \
+		"$(json_escape "$_tmsg")" >> "$TARGETS_JSON_TMP"
+}
+
+process_url_target() {
+	_sec="$1"
+	config_get _en "$_sec" enabled "1"
+	config_get T_NAME "$_sec" name "$_sec"
+	config_get T_PRESET "$_sec" preset "custom"
+	config_get T_URL "$_sec" url ""
+	config_get T_PATH "$_sec" target_path ""
+	config_get T_UA "$_sec" user_agent ""
+	config_get T_VALIDATE "$_sec" validate_cmd ""
+	config_get T_RELOAD "$_sec" reload_cmd ""
+	config_get T_CHECK "$_sec" check_cmd ""
+	config_get T_CHECK_DELAY "$_sec" check_delay "3"
+	config_get T_ROLLBACK "$_sec" rollback_on_fail "1"
+	config_get T_MODE "$_sec" mode ""
+
+	[ "$_en" = "1" ] || return 0
+	if [ -n "$ONLY_TARGET" ] && [ "$ONLY_TARGET" != "$T_NAME" ] && [ "$ONLY_TARGET" != "$_sec" ]; then
+		return 0
+	fi
+
+	apply_target_preset "$T_PRESET"
+	URL_TOTAL=$((URL_TOTAL + 1))
+
+	if [ -z "$T_URL" ] || [ -z "$T_PATH" ]; then
+		URL_FAILED=$((URL_FAILED + 1))
+		OVERALL_OK=0
+		log "ERROR: Target '${T_NAME}': url or target_path is empty"
+		record_target_result "$T_NAME" "$T_PATH" "error" "url or target_path is empty"
+		return 0
+	fi
+
+	if ! is_safe_abs_path "$T_PATH"; then
+		URL_FAILED=$((URL_FAILED + 1))
+		OVERALL_OK=0
+		log "ERROR: Target '${T_NAME}': rejected unsafe target_path '${T_PATH}'"
+		record_target_result "$T_NAME" "$T_PATH" "error" "unsafe target_path"
+		return 0
+	fi
+
+	log "Target '${T_NAME}': fetching $(redact_url "$T_URL") -> ${T_PATH}"
+	_staged="${WORK_DIR}/url_${URL_TOTAL}.tmp"
+	_code="$(http_fetch "$T_URL" "$_staged" "" "" "$T_UA" || true)"
+	if [ "$_code" != "200" ] || [ ! -s "$_staged" ]; then
+		URL_FAILED=$((URL_FAILED + 1))
+		OVERALL_OK=0
+		rm -f "$_staged"
+		log "ERROR: Target '${T_NAME}': download failed or empty response (HTTP ${_code})"
+		record_target_result "$T_NAME" "$T_PATH" "error" "download failed (HTTP ${_code})"
+		return 0
+	fi
+
+	_real_dest="${ROOT_PREFIX}${T_PATH}"
+	_new_sha="$(file_sha256 "$_staged" 2>/dev/null || true)"
+	_old_sha=""
+	[ -f "$_real_dest" ] && _old_sha="$(file_sha256 "$_real_dest" 2>/dev/null || true)"
+
+	if [ "$FORCE" -eq 0 ] && [ -n "$_new_sha" ] && [ "$_new_sha" = "$_old_sha" ]; then
+		URL_UNCHANGED=$((URL_UNCHANGED + 1))
+		rm -f "$_staged"
+		log "Target '${T_NAME}': unchanged (SHA256 matched, skipped write)"
+		record_target_result "$T_NAME" "$T_PATH" "unchanged" "SHA256 matched"
+		return 0
+	fi
+
+	# Pre-install validation on staged file
+	if [ -n "$T_VALIDATE" ] && [ "$T_VALIDATE" != "none" ]; then
+		log "Target '${T_NAME}': validating staged config..."
+		if ! run_validate_cmd "$T_VALIDATE" "$_staged"; then
+			URL_FAILED=$((URL_FAILED + 1))
+			OVERALL_OK=0
+			rm -f "$_staged"
+			log "ERROR: Target '${T_NAME}': validation failed; existing config left untouched"
+			record_target_result "$T_NAME" "$T_PATH" "validate_failed" "pre-install validation failed"
+			return 0
+		fi
+	fi
+
+	if [ "$DRY_RUN" -eq 1 ]; then
+		URL_UPDATED=$((URL_UPDATED + 1))
+		rm -f "$_staged"
+		log "Target '${T_NAME}' [dry-run]: validated & would update ${T_PATH}"
+		record_target_result "$T_NAME" "$T_PATH" "dry_run" "validated; would update"
+		return 0
+	fi
+
+	_had_prev=0
+	if [ -f "$_real_dest" ]; then
+		_had_prev=1
+		save_backup "$T_PATH"
+	fi
+
+	atomic_install "$_staged" "$T_PATH" "$T_MODE"
+	rm -f "$_staged"
+	log "Target '${T_NAME}': installed ${T_PATH}"
+
+	# Reload and optional liveness check with auto-rollback
+	_reload_ok=1
+	if [ -n "$T_RELOAD" ]; then
+		log "Target '${T_NAME}': running reload: ${T_RELOAD}"
+		if ! sh -c "$T_RELOAD" >/dev/null 2>&1; then
+			_reload_ok=0
+			log "ERROR: Target '${T_NAME}': reload command failed"
+		fi
+	fi
+
+	if [ "$_reload_ok" -eq 1 ] && [ -n "$T_CHECK" ]; then
+		[ "$T_CHECK_DELAY" -gt 0 ] && sleep "$T_CHECK_DELAY"
+		if ! sh -c "$T_CHECK" >/dev/null 2>&1; then
+			_reload_ok=0
+			log "ERROR: Target '${T_NAME}': post-reload health check failed (${T_CHECK})"
+		fi
+	fi
+
+	if [ "$_reload_ok" -eq 0 ]; then
+		OVERALL_OK=0
+		if [ "$T_ROLLBACK" = "1" ] && [ "$_had_prev" -eq 1 ] && [ "$CFG_BACKUP_ENABLED" = "1" ]; then
+			log "Target '${T_NAME}': rolling back ${T_PATH}..."
+			if restore_backup "$T_PATH"; then
+				[ -n "$T_RELOAD" ] && sh -c "$T_RELOAD" >/dev/null 2>&1 || true
+				URL_ROLLED_BACK=$((URL_ROLLED_BACK + 1))
+				record_target_result "$T_NAME" "$T_PATH" "rolled_back" "reload/check failed; automatically rolled back"
+				return 0
+			fi
+		fi
+		URL_FAILED=$((URL_FAILED + 1))
+		record_target_result "$T_NAME" "$T_PATH" "reload_failed" "reload or health check failed"
+		return 0
+	fi
+
+	URL_UPDATED=$((URL_UPDATED + 1))
+	record_target_result "$T_NAME" "$T_PATH" "updated" "updated and reloaded"
+}
+
+write_state_json() {
+	_ts="$(now_iso)"
+	_targets_arr="["
+	if [ -f "$TARGETS_JSON_TMP" ]; then
+		_first=1
+		while IFS= read -r _row; do
+			[ -n "$_row" ] || continue
+			if [ "$_first" -eq 1 ]; then
+				_targets_arr="${_targets_arr}${_row}"
+				_first=0
+			else
+				_targets_arr="${_targets_arr},${_row}"
+			fi
+		done < "$TARGETS_JSON_TMP"
+	fi
+	_targets_arr="${_targets_arr}]"
+
+	_ok_bool="true"
+	[ "$OVERALL_OK" -eq 0 ] && _ok_bool="false"
+	_dry_bool="false"
+	[ "$DRY_RUN" -eq 1 ] && _dry_bool="true"
+
+	_tmp="${STATE_JSON}.tmp"
+	cat > "$_tmp" <<EOF
+{
+  "timestamp": "$(json_escape "$_ts")",
+  "ok": ${_ok_bool},
+  "dry_run": ${_dry_bool},
+  "http_client": "$(detect_http_client)",
+  "dotfiles": {
+    "status": "$(json_escape "$DF_STATUS")",
+    "total": ${DF_TOTAL},
+    "updated": ${DF_UPDATED},
+    "unchanged": ${DF_UNCHANGED},
+    "skipped": ${DF_SKIPPED},
+    "failed": ${DF_FAILED}
+  },
+  "url_targets": {
+    "total": ${URL_TOTAL},
+    "updated": ${URL_UPDATED},
+    "unchanged": ${URL_UNCHANGED},
+    "failed": ${URL_FAILED},
+    "rolled_back": ${URL_ROLLED_BACK},
+    "items": ${_targets_arr}
+  }
+}
+EOF
+	mv -f "$_tmp" "$STATE_JSON"
+}
+
+# --- Subcommands ---
+
+cmd_sync() {
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--dry-run) DRY_RUN=1 ;;
+			--force) FORCE=1 ;;
+			--manual) MANUAL=1 ;;
+			--only)
+				shift
+				_val="${1:-all}"
+				case "$_val" in
+					all|dotfiles|urls) ONLY_MODE="$_val" ;;
+					*) ONLY_MODE="target"; ONLY_TARGET="$_val" ;;
+				esac
+				;;
+			*)
+				echo "Usage: dothub-sync sync [--dry-run] [--force] [--manual] [--only all|dotfiles|urls|<target_name>]" >&2
+				exit 2
+				;;
+		esac
+		shift
+	done
+
+	acquire_lock || exit 1
+	trap 'release_lock' EXIT INT TERM
+	mkdir_p "$WORK_DIR"
+
+	LOG_ACTIVE=1
+	: > "$LOG_FILE"
+	log "=== dothub-sync start (mode=${ONLY_MODE}${ONLY_TARGET:+:${ONLY_TARGET}}, dry_run=${DRY_RUN}, force=${FORCE}) ==="
+
+	# shellcheck disable=SC1090
+	. "$FUNCTIONS_SH"
+	config_load dothub-sync
+	load_main_config
+
+	if [ "$CFG_ENABLED" != "1" ] && [ "$MANUAL" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && [ "$FORCE" -eq 0 ] && [ "$ONLY_MODE" = "all" ]; then
+		log "Service is disabled in UCI (main.enabled=0); pass --manual/--force or enable in LuCI to run."
+		DF_STATUS="disabled"
+		write_state_json
+		exit 0
+	fi
+
+	config_foreach collect_hook hook
+
+	if [ "$ONLY_MODE" = "all" ] || [ "$ONLY_MODE" = "dotfiles" ]; then
+		sync_dotfiles || true
+	fi
+
+	if [ "$ONLY_MODE" = "all" ] || [ "$ONLY_MODE" = "urls" ] || [ "$ONLY_MODE" = "target" ]; then
+		config_foreach process_url_target url_target
+	fi
+
+	log "=== dothub-sync finished (ok=${OVERALL_OK}, dotfiles: ${DF_UPDATED} updated/${DF_UNCHANGED} unchanged/${DF_FAILED} failed; targets: ${URL_UPDATED} updated/${URL_UNCHANGED} unchanged/${URL_ROLLED_BACK} rolled_back/${URL_FAILED} failed) ==="
+	write_state_json
+
+	[ "$OVERALL_OK" -eq 1 ] && exit 0 || exit 1
+}
+
+find_reload_for_path() {
+	_want_path="$1"
+	_found_reload=""
+
+	_check_url_reload() {
+		_sec="$1"
+		config_get T_PRESET "$_sec" preset "custom"
+		config_get T_PATH "$_sec" target_path ""
+		config_get T_RELOAD "$_sec" reload_cmd ""
+		T_VALIDATE=""
+		T_CHECK=""
+		T_CHECK_DELAY="3"
+		T_MODE=""
+		apply_target_preset "$T_PRESET"
+		if [ "$T_PATH" = "$_want_path" ] && [ -n "$T_RELOAD" ]; then
+			_found_reload="$T_RELOAD"
+		fi
+	}
+	config_foreach _check_url_reload url_target
+
+	if [ -z "$_found_reload" ]; then
+		_rel="${_want_path#/}"
+		_check_hook_reload() {
+			_sec="$1"
+			config_get _en "$_sec" enabled "1"
+			[ "$_en" = "1" ] || return 0
+			config_get _pat "$_sec" pattern ""
+			config_get _rcmd "$_sec" reload_cmd ""
+			_pat="${_pat#/}"
+			# shellcheck disable=SC2254
+			case "$_rel" in
+				$_pat) [ -n "$_rcmd" ] && _found_reload="$_rcmd" ;;
+			esac
+		}
+		config_foreach _check_hook_reload hook
+	fi
+	printf '%s' "$_found_reload"
+}
+
+cmd_rollback() {
+	_target_path=""
+	while [ "$#" -gt 0 ]; do
+		case "$1" in
+			--no-reload) RUN_RELOAD=0 ;;
+			*) _target_path="$1" ;;
+		esac
+		shift
+	done
+
+	if [ -z "$_target_path" ] || ! is_safe_abs_path "$_target_path"; then
+		echo "Usage: dothub-sync rollback [--no-reload] </abs/path>" >&2
+		exit 2
+	fi
+
+	acquire_lock || exit 1
+	trap 'release_lock' EXIT INT TERM
+	mkdir_p "$WORK_DIR"
+	LOG_ACTIVE=1
+
+	restore_backup "$_target_path" || exit 1
+
+	if [ "$RUN_RELOAD" -eq 1 ]; then
+		# shellcheck disable=SC1090
+		. "$FUNCTIONS_SH"
+		config_load dothub-sync
+		_rcmd="$(find_reload_for_path "$_target_path")"
+		if [ -n "$_rcmd" ]; then
+			log "Running post-rollback reload: ${_rcmd}"
+			sh -c "$_rcmd" >/dev/null 2>&1 || log "WARN: post-rollback reload returned non-zero"
+		fi
+	fi
+}
+
+cmd_status() {
+	if [ -f "$STATE_JSON" ]; then
+		cat "$STATE_JSON"
+	else
+		printf '{"http_client":"%s","timestamp":null}\n' "$(detect_http_client)"
+	fi
+}
+
+ACTION="${1:-sync}"
+[ "$#" -gt 0 ] && shift
+
+case "$ACTION" in
+	sync) cmd_sync "$@" ;;
+	rollback) cmd_rollback "$@" ;;
+	status) cmd_status ;;
+	-h|--help|help)
+		cat <<EOF
+Usage: dothub-sync <command> [options]
+
+Commands:
+  sync [--dry-run] [--force] [--only all|dotfiles|urls|<target_name>]
+  rollback [--no-reload] </abs/path>
+  status
+EOF
+		;;
+	*)
+		echo "Unknown command: ${ACTION}" >&2
+		exit 2
+		;;
+esac

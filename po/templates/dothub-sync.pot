@@ -1,0 +1,338 @@
+msgid ""
+msgstr "Content-Type: text/plain; charset=UTF-8\n"
+
+msgid "%s · Dotfiles: %s (%d updated, %d unchanged, %d failed) · URL Targets: %d updated, %d unchanged, %d rolled back, %d failed"
+msgstr ""
+
+msgid "Action"
+msgstr ""
+
+msgid "Add Hook"
+msgstr ""
+
+msgid "Add URL Target"
+msgstr ""
+
+msgid "Allowed Target Prefixes"
+msgstr ""
+
+msgid "Auto-Rollback"
+msgstr ""
+
+msgid "Available Backups"
+msgstr ""
+
+msgid "Base URL of your DotHub instance (e.g. https://dothub.example.com). Required only if using Dotfiles Manifest Sync."
+msgstr ""
+
+msgid "Comma-separated relative path prefixes under / that dotfiles sync is permitted to write (default: etc/). Protects system directories from unintended writes."
+msgstr ""
+
+msgid "Command executed against the staged file before overwriting (%s is replaced with the staged file path). Leave empty for preset default, or set \"none\" to disable."
+msgstr ""
+
+msgid "Command executed once at the end of dotfiles sync if any matched file was updated."
+msgstr ""
+
+msgid "Command run after installing an updated file. Leave empty for preset default."
+msgstr ""
+
+msgid "Configured Hooks"
+msgstr ""
+
+msgid "Configured URL Targets"
+msgstr ""
+
+msgid "Core Preset"
+msgstr ""
+
+msgid "Cron Schedule"
+msgstr ""
+
+msgid "Cron expression must have exactly 5 fields (e.g. */30 * * * *)"
+msgstr ""
+
+msgid "Cron schedule cannot be empty"
+msgstr ""
+
+msgid "Custom"
+msgstr ""
+
+msgid "Disabled"
+msgstr ""
+
+msgid "DotHub Server URL"
+msgstr ""
+
+msgid "DotHub Sync"
+msgstr ""
+
+msgid "Dotfiles Hooks"
+msgstr ""
+
+msgid "Dotfiles Sync Hooks"
+msgstr ""
+
+msgid "Dotfiles Token"
+msgstr ""
+
+msgid "Dry Run"
+msgstr ""
+
+msgid "Dry Run Failed"
+msgstr ""
+
+msgid "Dry Run OK"
+msgstr ""
+
+msgid "Dry run completed with no errors."
+msgstr ""
+
+msgid "Edit Hook: %s"
+msgstr ""
+
+msgid "Edit URL Target: %s"
+msgstr ""
+
+msgid "Enable DotHub Sync"
+msgstr ""
+
+msgid "Enable Scheduled Sync (Cron)"
+msgstr ""
+
+msgid "Enabled"
+msgstr ""
+
+msgid "Failed to load status: %s"
+msgstr ""
+
+msgid "File Permissions"
+msgstr ""
+
+msgid "Force Sync"
+msgstr ""
+
+msgid "Full HTTP(S) URL to fetch (e.g. https://dothub.example.com/<token>/singbox). Stored with 0600 permissions in UCI and masked in logs."
+msgstr ""
+
+msgid "General & Dotfiles Manifest"
+msgstr ""
+
+msgid "HTTP Timeout (seconds)"
+msgstr ""
+
+msgid "HTTP client: %s · Cron: %s"
+msgstr ""
+
+msgid "Health Check Delay (s)"
+msgstr ""
+
+msgid "If reload or post-reload health check fails, automatically restore the previous backup and reload again."
+msgstr ""
+
+msgid "Ignore files coming from DotHub's desktop common/ layer (e.g. .zshrc, .gitconfig) so desktop dotfiles are never written to the router."
+msgstr ""
+
+msgid "Invalid characters in cron expression"
+msgstr ""
+
+msgid "Invalid cron field: %s"
+msgstr ""
+
+msgid "Keep Backups Before Overwriting"
+msgstr ""
+
+msgid "Last Sync Failed"
+msgstr ""
+
+msgid "Last Sync Log"
+msgstr ""
+
+msgid "Last Sync OK"
+msgstr ""
+
+msgid "Master switch for unattended scheduled syncs. Manual \"Sync Now\" and \"Dry Run\" work anytime."
+msgstr ""
+
+msgid "Match relative target paths synced from DotHub dotfiles (e.g. \"etc/homepage/*\" or \"etc/dnsmasq.d/*.conf\") to validate staged files before writing and reload services once after updates."
+msgstr ""
+
+msgid "Maximum time in seconds for each HTTP request (5-300, default 30)."
+msgstr ""
+
+msgid "Mode"
+msgstr ""
+
+msgid "Must be an absolute file path starting with /"
+msgstr ""
+
+msgid "Name"
+msgstr ""
+
+msgid "Name cannot be empty"
+msgstr ""
+
+msgid "No backups stored yet. Backups are created automatically before overwriting files."
+msgstr ""
+
+msgid "No sync has run since last reboot."
+msgstr ""
+
+msgid "No sync log yet."
+msgstr ""
+
+msgid "Off"
+msgstr ""
+
+msgid "Only enable if your DotHub server uses a self-signed certificate inside your LAN."
+msgstr ""
+
+msgid "Optional HTTP User-Agent header (useful for endpoints that auto-detect client format by User-Agent)."
+msgstr ""
+
+msgid "Optional command run after Reload Command to verify the service stayed alive (e.g. pidof sing-box >/dev/null)."
+msgstr ""
+
+msgid "Optional command run on each matched staged file before overwriting (%s is replaced with the staged file path)."
+msgstr ""
+
+msgid "Overview & Dotfiles"
+msgstr ""
+
+msgid "Path Glob Pattern"
+msgstr ""
+
+msgid "Path must not contain \"..\" or backslashes"
+msgstr ""
+
+msgid "Per-system dotfiles token from DotHub Portal. Leave empty if you only use the \"URL Targets\" tab."
+msgstr ""
+
+msgid "Post-Reload Health Check"
+msgstr ""
+
+msgid "Pre-Install Validate Command"
+msgstr ""
+
+msgid "Pre-fills default Target Path, Validate, Reload, Health Check, and File Mode when left blank below. Any field you fill in overrides the preset."
+msgstr ""
+
+msgid "Preset Default"
+msgstr ""
+
+msgid "Pull full configuration files directly from any HTTPS URL (such as DotHub subscription endpoints or remote config files). Each update is SHA256-deduplicated, optionally validated before replacing, backed up, reloaded, and automatically rolled back if the service fails to stay up."
+msgstr ""
+
+msgid "Pull router dotfiles from a DotHub server and safely update direct URL/subscription configs (honk-core, dae, sing-box, mihomo, dnsmasq, or custom) with ETag/SHA256 flash-wear protection, validation, reload hooks, and automatic rollback."
+msgstr ""
+
+msgid "Refresh"
+msgstr ""
+
+msgid "Refusing to write into protected system directory"
+msgstr ""
+
+msgid "Reload Command"
+msgstr ""
+
+msgid "Restore backup for \"%s\" and reload its service?"
+msgstr ""
+
+msgid "Restored backup for %s."
+msgstr ""
+
+msgid "Rollback"
+msgstr ""
+
+msgid "Rollback failed: %s"
+msgstr ""
+
+msgid "Save the previous version of modified files under /etc/dothub-sync/backups/ to enable one-click rollback and automatic recovery."
+msgstr ""
+
+msgid "Saved At (UTC)"
+msgstr ""
+
+msgid "Seconds to wait after reload before running the health check (0-60, default 3)."
+msgstr ""
+
+msgid "Shell glob matched against relative target path without leading slash (e.g. \"etc/homepage/*\", \"etc/config/homepage\")."
+msgstr ""
+
+msgid "Short label for this hook (e.g. homepage, dnsmasq, firewall)."
+msgstr ""
+
+msgid "Short unique identifier (letters, digits, \"-\", \"_\", \".\")."
+msgstr ""
+
+msgid "Size"
+msgstr ""
+
+msgid "Skip Desktop common/ Layer"
+msgstr ""
+
+msgid "Skip TLS Certificate Verification"
+msgstr ""
+
+msgid "Source URL"
+msgstr ""
+
+msgid "Standard 5-field cron expression (e.g. \"*/30 * * * *\" for every 30 minutes, \"0 */6 * * *\" for every 6 hours)."
+msgstr ""
+
+msgid "Sync"
+msgstr ""
+
+msgid "Sync Now"
+msgstr ""
+
+msgid "Sync completed successfully."
+msgstr ""
+
+msgid "Sync failed: %s"
+msgstr ""
+
+msgid "Sync finished with errors (exit code %d). Check the log below."
+msgstr ""
+
+msgid "Target \"%s\" sync failed. See Overview → Last Sync Log for details."
+msgstr ""
+
+msgid "Target \"%s\" synced successfully."
+msgstr ""
+
+msgid "Target File"
+msgstr ""
+
+msgid "Target File Path"
+msgstr ""
+
+msgid "URL / Subscription Targets"
+msgstr ""
+
+msgid "URL Targets"
+msgstr ""
+
+msgid "URL cannot be empty"
+msgstr ""
+
+msgid "URL must start with https:// or http://"
+msgstr ""
+
+msgid "Unknown error"
+msgstr ""
+
+msgid "Use 0600 for proxy configs containing credentials."
+msgstr ""
+
+msgid "Use only letters, digits, \".\", \"-\", and \"_\""
+msgstr ""
+
+msgid "User-Agent"
+msgstr ""
+
+msgid "Absolute destination path on the router. Leave empty to use the selected Core Preset default."
+msgstr ""
+
+msgid "Automatically run dothub-sync via /etc/crontabs/root. Unchanged files are skipped via ETag and SHA256 with zero flash writes."
+msgstr ""
