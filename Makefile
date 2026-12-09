@@ -7,9 +7,9 @@ LUCI_DESCRIPTION:=Lightweight OpenWrt pull client for DotHub dotfiles manifests 
 LUCI_DEPENDS:=+luci-base +rpcd-mod-ucode
 LUCI_PKGARCH:=all
 
-PKG_VERSION:=0.1.0
+PKG_VERSION:=0.1.1
 PKG_RELEASE:=1
-PKG_PO_VERSION:=0.1.0-r1
+PKG_PO_VERSION:=0.1.1-r1
 
 PKG_LICENSE:=Apache-2.0
 PKG_MAINTAINER:=stkevintan <stkevintan@zju.edu.cn>

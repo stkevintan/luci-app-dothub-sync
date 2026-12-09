@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # dothub-sync: OpenWrt pull client for DotHub dotfiles manifests and direct URL/subscription targets.
 
-set -eu
+# Note: do not use `set -u` because OpenWrt's /lib/functions.sh references unset variables (e.g. IPKG_INSTROOT).
+set -e
 
 ROOT_PREFIX="${DOTHUB_SYNC_ROOT:-}"
 STATE_DIR="${DOTHUB_SYNC_STATE_DIR:-/tmp/dothub-sync}"
@@ -159,7 +160,7 @@ http_fetch() {
 			set -- "$@" "$_url"
 			_code="$("$@" 2>/dev/null || echo "000")"
 			if [ -n "$_etag_out" ] && [ -f "$_hdr" ]; then
-				_new_etag="$(awk 'BEGIN{IGNORECASE=1} /^etag:/{sub(/^[^:]*:[ \t]*/,""); sub(/\r$/,""); v=$0} END{print v}' "$_hdr")"
+				_new_etag="$(awk 'tolower($0) ~ /^etag:/{sub(/^[^:]*:[ \t]*/,""); sub(/\r$/,""); v=$0} END{print v}' "$_hdr")"
 				[ -n "$_new_etag" ] && printf '%s' "$_new_etag" > "$_etag_out"
 			fi
 			rm -f "$_hdr"
@@ -288,6 +289,16 @@ backup_key_for_path() {
 	string_sha256 "$1"
 }
 
+file_mode() {
+	ls -ld "$1" 2>/dev/null | awk '{
+		p=$1; m=0;
+		if(substr(p,2,1)=="r") m+=400; if(substr(p,3,1)=="w") m+=200; if(substr(p,4,1)=="x"||substr(p,4,1)=="s") m+=100;
+		if(substr(p,5,1)=="r") m+=40;  if(substr(p,6,1)=="w") m+=20;  if(substr(p,7,1)=="x"||substr(p,7,1)=="s") m+=10;
+		if(substr(p,8,1)=="r") m+=4;   if(substr(p,9,1)=="w") m+=2;   if(substr(p,10,1)=="x"||substr(p,10,1)=="t") m+=1;
+		printf "%04d\n", m
+	}'
+}
+
 save_backup() {
 	_abs_path="$1"
 	_real_path="${ROOT_PREFIX}${_abs_path}"
@@ -299,7 +310,8 @@ save_backup() {
 	_key="$(backup_key_for_path "$_abs_path")"
 	cp -p "$_real_path" "${BACKUP_DIR}/${_key}.bak"
 	chmod 600 "${BACKUP_DIR}/${_key}.bak" 2>/dev/null || true
-	_orig_mode="$(stat -c '%a' "$_real_path" 2>/dev/null || echo "0644")"
+	_orig_mode="$(file_mode "$_real_path")"
+	is_valid_mode "$_orig_mode" || _orig_mode="0644"
 	{
 		printf 'path=%s\n' "$_abs_path"
 		printf 'mode=%s\n' "$_orig_mode"
